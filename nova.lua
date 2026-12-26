@@ -15,6 +15,14 @@
     game scripts), every instance we own is randomly named, WindUI's own ScreenGui
     is relocated and renamed, and protect_gui is attempted on all of it.
 
+    Hardening pass 2:
+      - PlayerGui fallback no longer appends a sibling ScreenGui. If no protected
+        container is available we nest inside the best existing game ScreenGui
+        (non-clipping preferred) and re-host if it dies, so the child count of
+        PlayerGui never changes.
+      - WindUI relocation is signal-driven instead of a 0.1s poll, so the root is
+        renamed in the same frame it is parented.
+
     Everything here is read-only: no module requires, no writes outside the overlay.
 ]]
 
@@ -36,6 +44,7 @@ local Connections = {}
 local EspGui = nil
 local ChamsFolder = nil
 local Window = nil
+local WindRoot = nil
 local VisualState = {
     MenuModalBtn = nil,
     MenuWasOpen = false,
@@ -109,8 +118,6 @@ if type(getgenv) == "function" then
 end
 
 registerCleanup(runFullCleanup)
-
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
 local ConfigPath = "Nova_ESP_Config.json"
 local LegacyConfigPath = "GuerraFria_ESP_Config.json"
@@ -291,7 +298,7 @@ end
 -- ==========================================================
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local NAMECHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+local NAMECHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 local function randomName(len)
     len = len or math.random(7, 12)
     local out = {}
@@ -300,20 +307,6 @@ local function randomName(len)
         out[i] = NAMECHARS:sub(idx, idx)
     end
     return table.concat(out)
-end
-
-local function getProtectedParent()
-    if type(gethui) == "function" then
-        local ok, ui = pcall(gethui)
-        if ok and ui and ui.Parent then
-            return ui, true
-        end
-    end
-    local ok, cg = pcall(function() return CoreGui end)
-    if ok and cg then
-        return cg, false
-    end
-    return PlayerGui, false
 end
 
 local function protectGui(inst)
@@ -332,56 +325,324 @@ local function protectGui(inst)
     end)
 end
 
-local UiParent, HasProtectedParent = getProtectedParent()
+-- Every ScreenGui we create or adopt. Used to keep the host scorer from
+-- picking our own containers as a parent.
+local OwnedGuis = {}
+
+local function isOwnedGui(inst)
+    return inst ~= nil and OwnedGuis[inst] == true
+end
+
+-- Host bookkeeping. Host.Instance is the container our overlay actually lives
+-- in. PlayerGui is only ever used as a last resort, and even then we keep
+-- trying to upgrade off it.
+local Host = {
+    Instance = nil,
+    Conns = {},
+}
+
+local HostWaitConns = {}
+
+local function isHostUsable()
+    return Host.Instance ~= nil and Host.Instance.Parent ~= nil and Host.Instance ~= PlayerGui
+end
+
+local function clearHostConns()
+    for i = #Host.Conns, 1, -1 do
+        pcall(function() Host.Conns[i]:Disconnect() end)
+        Host.Conns[i] = nil
+    end
+end
+
+local function clearHostWaitConns()
+    for i = #HostWaitConns, 1, -1 do
+        pcall(function() HostWaitConns[i]:Disconnect() end)
+        HostWaitConns[i] = nil
+    end
+end
+
+local acquireHost
+
+local function bindHost(host)
+    if Host.Instance == host and host.Parent then
+        return
+    end
+    clearHostConns()
+    Host.Instance = host
+
+    if EspGui then
+        EspGui.Parent = host
+    end
+    if ChamsFolder then
+        ChamsFolder.Parent = host
+    end
+    if WindRoot and WindRoot.Parent ~= host and host ~= PlayerGui then
+        pcall(function() WindRoot.Parent = host end)
+    end
+
+    if host ~= PlayerGui then
+        -- Host can die on respawn / map change. Fall back to re-picking.
+        table.insert(Host.Conns, host.AncestryChanged:Connect(function(_, parent)
+            if not parent and Host.Instance == host then
+                Host.Instance = nil
+                task.defer(acquireHost)
+            end
+        end))
+    end
+end
+
+-- Prefer hosts that will not clip us, then high display order, then busy trees.
+local function scoreHost(sg)
+    if not sg.Parent or sg == EspGui or isOwnedGui(sg) then
+        return -1
+    end
+    if not sg.Enabled then
+        return -1
+    end
+    local score = 0
+    if not sg.ClipsDescendants then
+        score = score + 1000
+    end
+    score = score + math.clamp(sg.DisplayOrder, -100, 400)
+    local okN, n = pcall(function() return #(sg:GetDescendants()) end)
+    if okN then
+        score = score + math.min(n, 400)
+    end
+    local okS, sz = pcall(function() return sg.AbsoluteSize end)
+    if okS and sz and (sz.X * sz.Y) > 200000 then
+        score = score + 150
+    end
+    return score
+end
+
+local function findBestHost()
+    local best, bestScore = nil, -1
+    local ok, kids = pcall(function() return PlayerGui:GetChildren() end)
+    if not ok then
+        return nil
+    end
+    for _, sg in ipairs(kids) do
+        if sg:IsA("ScreenGui") then
+            local s = scoreHost(sg)
+            if s > bestScore then
+                best, bestScore = sg, s
+            end
+        elseif sg:IsA("Folder") then
+            local ok2, sub = pcall(function() return sg:GetChildren() end)
+            if ok2 then
+                for _, s2 in ipairs(sub) do
+                    if s2:IsA("ScreenGui") then
+                        local s = scoreHost(s2)
+                        if s > bestScore then
+                            best, bestScore = s2, s
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+acquireHost = function()
+    if isHostUsable() then
+        return
+    end
+    local host = findBestHost()
+    if host then
+        bindHost(host)
+        return
+    end
+    if #HostWaitConns > 0 then
+        return
+    end
+
+    local deadline = os.clock() + 20
+    local function attempt()
+        if isHostUsable() then
+            clearHostWaitConns()
+            return
+        end
+        local h = findBestHost()
+        if h then
+            clearHostWaitConns()
+            bindHost(h)
+            return
+        end
+        if os.clock() > deadline then
+            clearHostWaitConns()
+            if not isHostUsable() then
+                bindHost(PlayerGui)
+            end
+        end
+    end
+
+    table.insert(HostWaitConns, PlayerGui.ChildAdded:Connect(function()
+        task.defer(attempt)
+    end))
+    table.insert(HostWaitConns, PlayerGui.DescendantAdded:Connect(function()
+        task.defer(attempt)
+    end))
+end
+
+local UiParent = nil
+
+do
+    local resolved = nil
+    if type(gethui) == "function" then
+        local ok, ui = pcall(gethui)
+        if ok and ui and ui.Parent then
+            resolved = ui
+        end
+    end
+    if not resolved then
+        local ok, cg = pcall(function() return CoreGui end)
+        if ok and cg and cg.Parent then
+            resolved = cg
+        end
+    end
+    if resolved then
+        UiParent = resolved
+    else
+        -- No protected container: nest inside an existing game ScreenGui so
+        -- PlayerGui:GetChildren() keeps its original length.
+        UiParent = findBestHost()
+    end
+end
 
 EspGui = Instance.new("ScreenGui")
 EspGui.Name = randomName()
 EspGui.IgnoreGuiInset = true
 EspGui.ResetOnSpawn = false
-EspGui.DisplayOrder = 0
+EspGui.DisplayOrder = (UiParent and UiParent ~= PlayerGui) and 1000 or 0
 EspGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-EspGui.Parent = UiParent
-protectGui(EspGui)
+OwnedGuis[EspGui] = true
 
 ChamsFolder = Instance.new("Folder")
 ChamsFolder.Name = randomName()
-ChamsFolder.Parent = UiParent
+OwnedGuis[ChamsFolder] = true
+
+if UiParent then
+    bindHost(UiParent)
+else
+    bindHost(PlayerGui)
+end
+if not isHostUsable() then
+    acquireHost()
+end
+
+protectGui(EspGui)
 protectGui(ChamsFolder)
 
--- WindUI parents its own ScreenGui wherever it likes (on Real, gethui hands back
--- RobloxGui). Drag it into the same protected container and rename the root.
--- Only the root is renamed: WindUI does name-based lookups inside its own tree.
+-- ==========================================================
+-- WINDUI ROOT ADOPTION (signal driven, no polling window)
+-- ==========================================================
+local WindState = {
+    Seen = {},
+    Conns = {},
+    ArmedUntil = 0,
+}
+
+local function looksLikeWindUi(inst)
+    if type(inst.Name) ~= "string" then
+        return false
+    end
+    return string.find(string.lower(inst.Name), "windui", 1, true) ~= nil
+end
+
+local function adoptWindRoot(inst)
+    if not inst or not inst:IsA("ScreenGui") then
+        return
+    end
+    if isOwnedGui(inst) or WindState.Seen[inst] then
+        return
+    end
+    if not looksLikeWindUi(inst) then
+        -- Blind window: only accept unnamed strangers briefly, and only if the
+        -- tree is small enough to not be a game HUD.
+        if os.clock() > WindState.ArmedUntil then
+            return
+        end
+        local ok, desc = pcall(function() return #(inst:GetDescendants()) end)
+        if ok and desc > 60 then
+            return
+        end
+    end
+
+    WindState.Seen[inst] = true
+    OwnedGuis[inst] = true
+
+    -- Rename first, synchronously, before anything else touches it.
+    pcall(function() inst.Name = randomName() end)
+    protectGui(inst)
+
+    if not WindRoot or not WindRoot.Parent then
+        WindRoot = inst
+    end
+
+    if isHostUsable() and inst.Parent ~= Host.Instance then
+        pcall(function() inst.Parent = Host.Instance end)
+    end
+end
+
+local function windWatcher(inst)
+    if inst and inst:IsA("ScreenGui") then
+        adoptWindRoot(inst)
+    end
+end
+
+local function installWindWatchers()
+    for _, container in ipairs({ PlayerGui, CoreGui }) do
+        if container then
+            local ok1, c1 = pcall(function() return container.ChildAdded:Connect(windWatcher) end)
+            if ok1 and c1 then
+                table.insert(WindState.Conns, c1)
+            end
+            local ok2, c2 = pcall(function() return container.DescendantAdded:Connect(windWatcher) end)
+            if ok2 and c2 then
+                table.insert(WindState.Conns, c2)
+            end
+        end
+    end
+end
+
+local function armWindWindow(seconds)
+    WindState.ArmedUntil = os.clock() + (seconds or 10)
+end
+
+local function stopWindWatchers()
+    for i = #WindState.Conns, 1, -1 do
+        pcall(function() WindState.Conns[i]:Disconnect() end)
+        WindState.Conns[i] = nil
+    end
+end
+
+installWindWatchers()
+
+-- Safety net: catches a root parented somewhere the signals above did not
+-- cover, and retires the watchers once things settle.
 task.spawn(function()
-    local renamed = false
-    for _ = 1, 150 do
-        local found = nil
-        for _, container in ipairs({ PlayerGui, UiParent, CoreGui }) do
-            local ok, kids = pcall(function() return container:GetChildren() end)
-            if ok then
-                for _, inst in ipairs(kids) do
-                    if inst:IsA("ScreenGui") and inst ~= EspGui
-                        and string.find(inst.Name, "WindUI", 1, true) then
-                        found = inst
-                        break
+    local deadline = os.clock() + 8
+    while os.clock() < deadline do
+        if WindRoot and WindRoot.Parent then
+            break
+        end
+        for _, container in ipairs({ PlayerGui, CoreGui }) do
+            if container then
+                local ok, kids = pcall(function() return container:GetChildren() end)
+                if ok then
+                    for _, inst in ipairs(kids) do
+                        if inst:IsA("ScreenGui") and looksLikeWindUi(inst) then
+                            adoptWindRoot(inst)
+                        end
                     end
                 end
             end
-            if found then
-                break
-            end
         end
-        if found then
-            if HasProtectedParent and found.Parent ~= UiParent then
-                pcall(function() found.Parent = UiParent end)
-            end
-            protectGui(found)
-            if not renamed then
-                renamed = true
-                pcall(function() found.Name = randomName() end)
-            end
-        end
-        task.wait(0.1)
+        RunService.Heartbeat:Wait()
     end
+    task.wait(1)
+    stopWindWatchers()
 end)
 
 -- Helpers de criacao de GUI
@@ -2106,6 +2367,10 @@ connectSignal(RunService.RenderStepped, function()
     end
 end)
 
+armWindWindow(10)
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+armWindWindow(1)
 Window = WindUI:CreateWindow({
     Title = "Nova ESP",
     Icon = "eye",
@@ -2128,6 +2393,18 @@ Window = WindUI:CreateWindow({
         Draggable = true,
     },
 })
+
+-- WindUI can parent late; catch it once more and stop watching shortly after.
+task.spawn(function()
+    local deadline = os.clock() + 4
+    while os.clock() < deadline do
+        if WindRoot and WindRoot.Parent then
+            break
+        end
+        task.wait(0.05)
+    end
+    stopWindWatchers()
+end)
 
 local function buildMenuUI()
     local TabGeneral = Window:Tab({ Title = "General", Icon = "eye" })
